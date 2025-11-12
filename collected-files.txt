@@ -1,0 +1,601 @@
+================================================
+COLLECTED FILES - Wed, Nov 12, 2025  1:54:50 PM
+Project: file-compressor-backend
+================================================
+
+Folder Structure:
+================================================
+src/app.controller.spec.ts
+src/app.controller.ts
+src/app.module.ts
+src/app.service.ts
+src/compression/compression.controller.ts
+src/compression/compression.module.ts
+src/compression/compression.service.ts
+src/compression/dto/compress.dto.ts
+src/compression/interfaces/compression-result.interface.ts
+src/compression/pdf.service.ts
+src/config/multer.config.ts
+src/filters/http-exception.filter.ts
+src/main.ts
+
+================================================
+
+
+// ==================== app.controller.spec.ts ====================
+import { Test, TestingModule } from '@nestjs/testing';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
+
+describe('AppController', () => {
+  let appController: AppController;
+
+  beforeEach(async () => {
+    const app: TestingModule = await Test.createTestingModule({
+      controllers: [AppController],
+      providers: [AppService],
+    }).compile();
+
+    appController = app.get<AppController>(AppController);
+  });
+
+  describe('root', () => {
+    it('should return "Hello World!"', () => {
+      expect(appController.getHello()).toBe('Hello World!');
+    });
+  });
+});
+
+
+// ==================== app.controller.ts ====================
+import { Controller, Get } from '@nestjs/common';
+import { AppService } from './app.service';
+
+@Controller()
+export class AppController {
+  constructor(private readonly appService: AppService) {}
+
+  @Get()
+  getHello(): string {
+    return this.appService.getHello();
+  }
+}
+
+
+// ==================== app.module.ts ====================
+// ==================== src/app.module.ts ====================
+import { Module } from '@nestjs/common';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { ConfigModule } from '@nestjs/config';
+import { CompressionModule } from './compression/compression.module';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true }),
+    ThrottlerModule.forRoot([{
+      ttl: 60000,
+      limit: 10,
+    }]),
+    CompressionModule,
+  ],
+  controllers: [AppController],
+  providers: [AppService],
+})
+export class AppModule { }
+
+// ==================== app.service.ts ====================
+import { Injectable } from '@nestjs/common';
+
+@Injectable()
+export class AppService {
+  getHello(): string {
+    return 'Hello World!';
+  }
+}
+
+
+// ==================== compression/compression.controller.ts ====================
+import {
+  Controller,
+  Post,
+  UseInterceptors,
+  UploadedFile,
+  Query,
+  Res,
+  BadRequestException,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
+import { Throttle } from '@nestjs/throttler';
+import { CompressionService } from './compression.service';
+import { PdfService } from './pdf.service';
+import { CompressImageDto, CompressPdfDto } from './dto/compress.dto';
+import { multerConfig, multerPdfConfig } from '../config/multer.config';
+
+@Controller('api/compress')
+export class CompressionController {
+  constructor(
+    private readonly compressionService: CompressionService,
+    private readonly pdfService: PdfService,
+  ) { }
+
+  @Post('image')
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  @UseInterceptors(FileInterceptor('file', multerConfig))
+  async compressImage(
+    @UploadedFile() file: Express.Multer.File,
+    @Query() dto: CompressImageDto,
+    @Res() res: Response,
+  ) {
+    if (!file) {
+      throw new BadRequestException('No file uploaded');
+    }
+
+    const result = await this.compressionService.compressImage(
+      file,
+      dto.quality,
+      dto.format,
+    );
+
+    res.setHeader('Content-Type', result.mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="compressed-${Date.now()}.${result.format}"`,
+    );
+    res.setHeader('X-Original-Size', result.originalSize.toString());
+    res.setHeader('X-Compressed-Size', result.compressedSize.toString());
+    res.setHeader('X-Compression-Ratio', result.compressionRatio);
+    res.setHeader('X-Saved-Bytes', (result.originalSize - result.compressedSize).toString());
+
+    return res.send(result.buffer);
+  }
+
+  @Post('pdf')
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  @UseInterceptors(FileInterceptor('file', multerPdfConfig))
+  async compressPdf(
+    @UploadedFile() file: Express.Multer.File,
+    @Query() dto: CompressPdfDto,
+    @Res() res: Response,
+  ) {
+    if (!file) {
+      throw new BadRequestException('No file uploaded');
+    }
+
+    const result = await this.pdfService.compressPdf(file, dto.quality);
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="compressed-${Date.now()}.pdf"`,
+    );
+    res.setHeader('X-Original-Size', result.originalSize.toString());
+    res.setHeader('X-Compressed-Size', result.compressedSize.toString());
+    res.setHeader('X-Compression-Ratio', result.compressionRatio);
+    res.setHeader('X-Page-Count', result.pageCount.toString());
+    res.setHeader('X-Saved-Bytes', (result.originalSize - result.compressedSize).toString());
+
+    return res.send(result.buffer);
+  }
+}
+
+// ==================== compression/compression.module.ts ====================
+// ==================== UPDATE src/compression/compression.module.ts ====================
+import { Module } from '@nestjs/common';
+import { CompressionController } from './compression.controller';
+import { CompressionService } from './compression.service';
+import { PdfService } from './pdf.service';
+
+@Module({
+  controllers: [CompressionController],
+  providers: [CompressionService, PdfService],
+})
+export class CompressionModule { }
+
+// ==================== compression/compression.service.ts ====================
+import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import sharp from 'sharp';
+import { CompressionResult } from './interfaces/compression-result.interface';
+
+@Injectable()
+export class CompressionService {
+  private readonly logger = new Logger(CompressionService.name);
+  private readonly maxFileSize = 10 * 1024 * 1024; // 10MB
+  private readonly allowedMimeTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+
+  async compressImage(
+    file: Express.Multer.File,
+    quality?: number,
+    format?: 'jpeg' | 'png' | 'webp',
+  ): Promise<CompressionResult> {
+    if (!file) {
+      throw new BadRequestException('No file provided');
+    }
+
+    if (file.size > this.maxFileSize) {
+      throw new BadRequestException('File size exceeds 10MB limit');
+    }
+
+    if (!this.allowedMimeTypes.includes(file.mimetype)) {
+      throw new BadRequestException('Invalid file type. Only JPEG, PNG, and WebP are allowed');
+    }
+
+    try {
+      const originalSize = file.size;
+      let sharpInstance = sharp(file.buffer);
+
+      const metadata = await sharpInstance.metadata();
+      const outputFormat = format || this.detectFormat(file.mimetype);
+      const finalQuality = quality || this.getOptimalQuality(outputFormat, originalSize);
+
+      switch (outputFormat) {
+        case 'jpeg':
+          sharpInstance = sharpInstance.jpeg({ quality: finalQuality, progressive: true, mozjpeg: true });
+          break;
+        case 'png':
+          sharpInstance = sharpInstance.png({
+            quality: finalQuality,
+            compressionLevel: 9,
+            palette: true
+          });
+          break;
+        case 'webp':
+          sharpInstance = sharpInstance.webp({ quality: finalQuality, effort: 6 });
+          break;
+      }
+
+      const compressedBuffer = await sharpInstance.toBuffer();
+      const compressedSize = compressedBuffer.length;
+
+      // Return original if compressed is larger
+      if (compressedSize >= originalSize) {
+        this.logger.warn(`Image already optimal, returning original`);
+        return {
+          originalSize,
+          compressedSize: originalSize,
+          compressionRatio: '0.00%',
+          format: outputFormat,
+          buffer: file.buffer,
+          mimeType: file.mimetype,
+        };
+      }
+
+      const ratio = ((1 - compressedSize / originalSize) * 100).toFixed(2);
+
+      return {
+        originalSize,
+        compressedSize,
+        compressionRatio: `${ratio}%`,
+        format: outputFormat,
+        buffer: compressedBuffer,
+        mimeType: `image/${outputFormat}`,
+      };
+    } catch (error) {
+      throw new BadRequestException(`Compression failed: ${error.message}`);
+    }
+  }
+
+  private detectFormat(mimetype: string): 'jpeg' | 'png' | 'webp' {
+    if (mimetype.includes('png')) return 'png';
+    if (mimetype.includes('webp')) return 'webp';
+    return 'jpeg';
+  }
+
+  private getOptimalQuality(format: string, fileSize: number): number {
+    // Auto-optimize quality based on file size
+    if (fileSize > 5 * 1024 * 1024) return 75; // >5MB: aggressive
+    if (fileSize > 2 * 1024 * 1024) return 80; // >2MB: moderate
+    return 85; // <2MB: light compression
+  }
+}
+
+// ==================== compression/dto/compress.dto.ts ====================
+import { IsInt, IsOptional, Min, Max, IsIn } from 'class-validator';
+import { Transform } from 'class-transformer';
+
+export class CompressImageDto {
+  @IsOptional()
+  @Transform(({ value }) => parseInt(value))
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  quality?: number = 80;
+
+  @IsOptional()
+  @IsIn(['jpeg', 'png', 'webp'])
+  format?: 'jpeg' | 'png' | 'webp';
+}
+
+export class CompressPdfDto {
+  @IsOptional()
+  @IsIn(['low', 'medium', 'high'])
+  quality?: 'low' | 'medium' | 'high' = 'medium';
+}
+
+// ==================== compression/interfaces/compression-result.interface.ts ====================
+// ==================== UPDATE src/compression/interfaces/compression-result.interface.ts ====================
+export interface CompressionResult {
+  originalSize: number;
+  compressedSize: number;
+  compressionRatio: string;
+  format: string;
+  buffer: Buffer;
+  mimeType: string;
+}
+
+export interface PdfCompressionResult {
+  originalSize: number;
+  compressedSize: number;
+  compressionRatio: string;
+  buffer: Buffer;
+  pageCount: number;
+  mimeType: string;
+}
+
+// ==================== compression/pdf.service.ts ====================
+import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { PDFDocument } from 'pdf-lib';
+import * as fs from 'fs';
+import * as path from 'path';
+import { execSync } from 'child_process';
+import { PdfCompressionResult } from './interfaces/compression-result.interface';
+
+@Injectable()
+export class PdfService {
+  private readonly logger = new Logger(PdfService.name);
+  private readonly maxFileSize = 20 * 1024 * 1024; // 20MB
+  private readonly tempDir = path.join(process.cwd(), 'temp');
+  private ghostscriptAvailable: boolean | null = null;
+
+  constructor() {
+    if (!fs.existsSync(this.tempDir)) {
+      fs.mkdirSync(this.tempDir, { recursive: true });
+    }
+    this.checkGhostscript();
+  }
+
+  private checkGhostscript(): boolean {
+    if (this.ghostscriptAvailable !== null) {
+      return this.ghostscriptAvailable;
+    }
+
+    try {
+      const gsCommand = process.platform === 'win32' ? 'gswin64c' : 'gs';
+      execSync(`${gsCommand} --version`, { stdio: 'ignore' });
+      this.ghostscriptAvailable = true;
+      this.logger.log(`✅ Ghostscript detected (${gsCommand})`);
+      return true;
+    } catch {
+      this.ghostscriptAvailable = false;
+      this.logger.warn('⚠️  Ghostscript not found - Using basic compression');
+      return false;
+    }
+  }
+
+  async compressPdf(
+    file: Express.Multer.File,
+    quality: 'low' | 'medium' | 'high' = 'medium',
+  ): Promise<PdfCompressionResult> {
+    if (!file) {
+      throw new BadRequestException('No file provided');
+    }
+
+    if (file.size > this.maxFileSize) {
+      throw new BadRequestException('File size exceeds 20MB limit');
+    }
+
+    if (file.mimetype !== 'application/pdf') {
+      throw new BadRequestException('Invalid file type. Only PDF files are allowed');
+    }
+
+    try {
+      const originalSize = file.size;
+      let compressedBuffer: Buffer;
+
+      if (this.checkGhostscript()) {
+        try {
+          compressedBuffer = await this.compressWithGhostscript(file, quality);
+          this.logger.log(`✅ Compressed [${quality}]: ${this.formatBytes(originalSize)} → ${this.formatBytes(compressedBuffer.length)}`);
+        } catch (error) {
+          this.logger.error(`Ghostscript failed: ${error.message}`);
+          compressedBuffer = await this.compressWithPdfLib(file);
+        }
+      } else {
+        compressedBuffer = await this.compressWithPdfLib(file);
+      }
+
+      const pdfDoc = await PDFDocument.load(file.buffer, {
+        ignoreEncryption: true,
+      });
+      const pageCount = pdfDoc.getPageCount();
+
+      const compressedSize = compressedBuffer.length;
+      const ratio = originalSize > compressedSize
+        ? ((1 - compressedSize / originalSize) * 100).toFixed(2)
+        : '0.00';
+
+      return {
+        originalSize,
+        compressedSize,
+        compressionRatio: `${ratio}%`,
+        buffer: compressedBuffer,
+        pageCount,
+        mimeType: 'application/pdf',
+      };
+    } catch (error) {
+      throw new BadRequestException(`PDF compression failed: ${error.message}`);
+    }
+  }
+
+  private async compressWithGhostscript(
+    file: Express.Multer.File,
+    quality: 'low' | 'medium' | 'high',
+  ): Promise<Buffer> {
+    const timestamp = Date.now();
+    const inputPath = path.join(this.tempDir, `input-${timestamp}.pdf`);
+    const outputPath = path.join(this.tempDir, `output-${timestamp}.pdf`);
+
+    try {
+      fs.writeFileSync(inputPath, file.buffer);
+
+      const qualitySettings = {
+        low: { preset: '/screen', dpi: 72 },      // Smallest - web only
+        medium: { preset: '/screen', dpi: 100 },  // Balanced - email/web
+        high: { preset: '/ebook', dpi: 150 },     // Better quality - print OK
+      };
+
+      const config = qualitySettings[quality];
+      const gsCommand = process.platform === 'win32' ? 'gswin64c' : 'gs';
+
+      const command = `${gsCommand} -sDEVICE=pdfwrite -dCompatibilityLevel=1.4 -dPDFSETTINGS=${config.preset} -dNOPAUSE -dQUIET -dBATCH -dCompressFonts=true -dDetectDuplicateImages=true -dDownsampleColorImages=true -dDownsampleGrayImages=true -dDownsampleMonoImages=true -dColorImageResolution=${config.dpi} -dGrayImageResolution=${config.dpi} -dMonoImageResolution=${config.dpi} -dColorImageDownsampleType=/Bicubic -dGrayImageDownsampleType=/Bicubic -dAutoRotatePages=/None -sOutputFile="${outputPath}" "${inputPath}"`;
+
+      execSync(command, { stdio: 'pipe' });
+
+      if (!fs.existsSync(outputPath)) {
+        throw new Error('Compression output not created');
+      }
+
+      const compressedBuffer = fs.readFileSync(outputPath);
+
+      if (compressedBuffer.length >= file.buffer.length) {
+        this.logger.warn('⚠️  Compressed >= original, returning original');
+        return file.buffer;
+      }
+
+      return compressedBuffer;
+    } finally {
+      try {
+        if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+        if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
+      } catch (cleanupError) {
+        this.logger.warn(`Cleanup failed: ${cleanupError.message}`);
+      }
+    }
+  }
+
+  private async compressWithPdfLib(file: Express.Multer.File): Promise<Buffer> {
+    const pdfDoc = await PDFDocument.load(file.buffer, {
+      ignoreEncryption: true,
+    });
+
+    pdfDoc.setTitle('');
+    pdfDoc.setAuthor('');
+    pdfDoc.setSubject('');
+    pdfDoc.setKeywords([]);
+    pdfDoc.setProducer('');
+    pdfDoc.setCreator('');
+
+    const compressedBuffer = await pdfDoc.save({
+      useObjectStreams: true,
+      addDefaultPage: false,
+    });
+
+    this.logger.warn('⚠️  Using basic compression (limited)');
+    return Buffer.from(compressedBuffer);
+  }
+
+  private formatBytes(bytes: number): string {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(2) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+}
+
+// ==================== config/multer.config.ts ====================
+// ==================== UPDATE src/config/multer.config.ts ====================
+import { MulterOptions } from '@nestjs/platform-express/multer/interfaces/multer-options.interface';
+import { memoryStorage } from 'multer';
+
+export const multerConfig: MulterOptions = {
+  storage: memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024, // 10MB
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (allowedMimes.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Invalid file type. Only JPEG, PNG, and WebP are allowed'), false);
+    }
+  },
+};
+
+export const multerPdfConfig: MulterOptions = {
+  storage: memoryStorage(),
+  limits: {
+    fileSize: 20 * 1024 * 1024, // 20MB for PDF
+  },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype === 'application/pdf') {
+      cb(null, true);
+    } else {
+      cb(new Error('Invalid file type. Only PDF files are allowed'), false);
+    }
+  },
+};
+
+// ==================== filters/http-exception.filter.ts ====================
+// ==================== src/filters/http-exception.filter.ts ====================
+import {
+  ExceptionFilter,
+  Catch,
+  ArgumentsHost,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
+import { Response } from 'express';
+
+@Catch()
+export class HttpExceptionFilter implements ExceptionFilter {
+  catch(exception: unknown, host: ArgumentsHost) {
+    const ctx = host.switchToHttp();
+    const response = ctx.getResponse<Response>();
+
+    const status =
+      exception instanceof HttpException
+        ? exception.getStatus()
+        : HttpStatus.INTERNAL_SERVER_ERROR;
+
+    const message =
+      exception instanceof HttpException
+        ? exception.message
+        : 'Internal server error';
+
+    response.status(status).json({
+      statusCode: status,
+      message,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}
+
+// ==================== main.ts ====================
+// ==================== src/main.ts ====================
+import { NestFactory } from '@nestjs/core';
+import { ValidationPipe } from '@nestjs/common';
+import { AppModule } from './app.module';
+import { HttpExceptionFilter } from './filters/http-exception.filter';
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+
+  app.enableCors();
+  app.useGlobalPipes(new ValidationPipe({
+    whitelist: true,
+    forbidNonWhitelisted: true,
+    transform: true,
+  }));
+  app.useGlobalFilters(new HttpExceptionFilter());
+
+  const port = process.env.PORT || 8000;
+  await app.listen(port);
+  console.log(`🚀 Server running on http://localhost:${port}`);
+}
+bootstrap();
+
+================================================
+END OF COLLECTION - Total files: 13
+================================================
